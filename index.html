@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Retirement withdrawal simulator</title>
+<style>
+:root{--bg:#f3f6f7;--panel:#fff;--ink:#15262d;--mute:#586b73;--line:#d5dee1;--abw:#086788;--fix:#c2410c;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#101a1f;--panel:#17252b;--ink:#e5eef0;--mute:#9db0b7;--line:#2e4148;--abw:#5cc3e0;--fix:#ff9a5c;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:20px;display:grid;gap:16px;grid-template-columns:280px 1fr}
+h1{grid-column:1/-1;margin:0;font:600 28px Georgia,serif}
+section,aside{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;min-width:0}
+label{display:block;margin-bottom:8px;color:var(--mute)}
+input,select{display:block;width:100%;padding:6px;font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:4px}
+input[type=checkbox]{display:inline;width:auto;margin-right:6px}
+button{width:100%;padding:10px;font:600 15px system-ui;border:0;border-radius:4px;background:var(--abw);color:var(--panel);cursor:pointer}
+canvas{width:100%;height:440px;display:block}
+.scroll{overflow:auto;max-height:340px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:3px 8px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+#msg,#warn{color:var(--fix)}
+@media(max-width:750px){main{grid-template-columns:1fr}}
+#verdict{color:#111}#verdict b{display:block;font-size:30px}
+label{position:relative}
+[hidden]{display:none!important}
+.tip{text-decoration:underline dotted;cursor:help}
+.tip::after{content:attr(data-tip);position:absolute;left:0;right:0;top:100%;z-index:5;padding:8px;background:var(--ink);color:var(--bg);border-radius:4px;font-size:13px;line-height:1.4;pointer-events:none;top:1.7em;visibility:hidden}
+.tip:hover::after{visibility:visible;transition:visibility 0s 2s}
+</style></head><body>
+<main>
+<h1>Retirement withdrawal simulator</h1>
+<aside>
+<label>Method<select id="method"></select></label>
+<div id="swrbox"><label>Fixed withdrawal by<select id="swrType"><option value="rate">Rate</option><option value="amount">Amount</option></select></label>
+<label id="ratebox">Fixed withdrawal rate, % of starting portfolio<input id="rate" type="number" step="0.1" value="4"></label>
+<label id="amountbox">Fixed yearly amount<input id="amount" type="number" value="40000"></label></div>
+<label>Retirement age<input id="age" type="number" value="65"></label>
+<label>Starting portfolio (P)<input id="P" type="number" value="1000000"></label>
+<label>Expected real compound return, % (r)<input id="r" type="number" step="0.1" value="4"></label>
+<label>Volatility, %<input id="vol" type="number" step="0.5" value="12"></label>
+<label>Years of withdrawals (n)<input id="n" type="number" value="30"></label>
+<label>Withdrawal growth, % (g)<input id="g" type="number" step="0.1" value="0"></label>
+<label>Terminal balance (B)<input id="B" type="number" value="0"></label>
+<label>Number of samples (N)<input id="N" type="number" value="500"></label>
+<label>Additional yearly income<input id="incomeText" value="0"><small id="incomeRead"></small></label>
+<label>Discard extreme sequences<select id="sigma"><option value="0">Off</option><option value="2">Beyond 2σ (1 in 22)</option><option value="3">Beyond 3σ (1 in 370)</option><option value="5">Beyond 5σ (1 in 1.7 million)</option></select></label>
+<label>Minimum yearly spending<input id="min" type="number" value="30000"></label>
+<label><input id="floor" type="checkbox">Raise spending to the minimum</label>
+<label id="maxbox">Maximum yearly spending<input id="max" type="number" placeholder="No limit"></label>
+<label>Seed used for these results<input id="seed" type="number" value="1"></label>
+<label><input id="newseed" type="checkbox" checked>New seed on every run</label>
+<label><input id="tails" type="checkbox">Show 1st and 99th percentiles</label>
+<button id="run">Run simulation</button>
+<p id="warn" role="status" hidden></p>
+<p id="msg" role="alert"></p>
+</aside>
+<div style="display:grid;gap:16px;align-content:start;min-width:0">
+<section><label>Chart shows<select id="view" style="width:auto"><option value="spending">Yearly spending</option><option value="balance">Portfolio value</option></select></label><canvas id="chart" aria-label="Withdrawal percentiles by age"></canvas><div id="read">Point at the chart to read values.</div></section>
+<section id="verdict" aria-live="polite"></section>
+<section id="summary"></section>
+<section class="scroll"><table id="table"></table></section>
+</div>
+</main>
+<script id="engine">
+// Add new withdrawal approaches here: (state, inputs) => amount wanted this year
+const METHODS = {
+  abw: { name: "Amortization based (ABW)", withdraw({balance, yearsLeft}, {r, g, B}) {
+    let factor = 0;
+    for (let t = 0; t < yearsLeft; t++) factor += Math.pow((1 + g) / (1 + r), t);
+    return Math.max(0, (balance - B / Math.pow(1 + r, yearsLeft)) / factor);
+  }},
+  fixed: { name: "Fixed withdrawal rate (SWR, 4% rule)", withdraw({year}, {P, rate, amount, swrType, g}) {
+    return (swrType === "amount" ? amount : P * rate) * Math.pow(1 + g, year);
+  }}
+};
+function rng(a) { // mulberry32
+  return () => { a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+// Lognormal annual returns whose median compound return is r
+function returns(p, rand) {
+  const mu = Math.log(1 + p.r), s = Math.sqrt(Math.log(1 + (p.vol / (1 + p.r)) ** 2));
+  for (;;) {
+    let sum = 0; const out = [];
+    for (let i = 0; i < p.n; i++) {
+      const x = mu + s * Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+      sum += x; out.push(Math.exp(x) - 1);
+    }
+    if (!p.sigma || Math.abs(sum / p.n - mu) <= p.sigma * s / Math.sqrt(p.n) + 1e-12) return out;
+  }
+}
+// "3000,5; 2000,7; 1000": amount,years segments in sequence; an amount alone lasts for good
+function parseIncome(text, n) {
+  const parts = text.split(";").map(x => x.trim()), out = [], words = [];
+  while (parts.length && parts.at(-1) === "") parts.pop();
+  let start = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const [a, y, extra] = parts[i].split(",").map(x => x.trim());
+    if (!/^\d+(\.\d+)?$/.test(a) || extra !== undefined || (y === undefined ? i < parts.length - 1 : !/^[1-9]\d*$/.test(y))) return null;
+    const end = y === undefined ? Infinity : start + +y;
+    for (let t = start; t < Math.min(end, n); t++) out[t] = +a;
+    words.push((end === Infinity ? `year ${start + 1} on` : `years ${start + 1}–${end}`) + `: ${(+a).toLocaleString("en-US")}`);
+    start = end;
+  }
+  return {values: Array.from({length: n}, (_, t) => out[t] || 0), text: words.join("; ") || "none"};
+}
+function path(p, R) {
+  const bal = [p.P];
+  let balance = p.P, below = 0, short = false, dry = false, unmet = false, low = 0;
+  const paid = R.map((ret, i) => {
+    let want = METHODS[p.method].withdraw({balance, yearsLeft: p.n - i, year: i}, p);
+    const income = p.income ? p.income[i] : 0;
+    want += income;
+    if (want < p.min - 0.005) { below++; if (p.floor) want = p.min; }
+    want = Math.min(want, p.max ?? Infinity);
+    if (balance < 0.005) dry = true;
+    const w = Math.max(0, Math.min(want, balance + income));
+    if (w < want - 0.005) unmet = true;
+    if (w < p.min - 0.005) { short = true; low++; }
+    balance = Math.max(0, balance + income - w) * (1 + ret);
+    bal.push(balance);
+    return w;
+  });
+  return {paid, bal, low, below, short, dry, unmet, end: balance};
+}
+function percentile(sorted, q) {
+  const h = (sorted.length - 1) * q, l = Math.floor(h);
+  return sorted[l] + (sorted[Math.min(l + 1, sorted.length - 1)] - sorted[l]) * (h - l);
+}
+function simulate(p) {
+  const rand = rng(p.seed), paths = [];
+  for (let i = 0; i < p.N; i++) paths.push(path(p, returns(p, rand)));
+  const bands = key => {
+    const years = paths[0][key].map((_, y) => paths.map(x => x[key][y]).sort((a, b) => a - b));
+    return [1,10,20,30,40,50,60,70,80,90,99].map(q => years.map(v => percentile(v, q / 100)));
+  };
+  const flat = path(p, Array(p.n).fill(p.r));
+  return {
+    lines: bands("paid"), balLines: bands("bal"),
+    fixed: flat.paid, fixedBal: flat.bal,
+    lowYears: paths.reduce((a, x) => a + x.low, 0),
+    seqBelow: paths.filter(x => x.below).length,
+    events: paths.reduce((a, x) => a + x.below, 0),
+    short: paths.filter(x => x.short).length,
+    dry: paths.filter(x => x.dry).length,
+    unmet: paths.filter(x => x.unmet).length,
+    success: paths.filter(x => !x.short && !x.unmet && (p.B === 0 ? !x.dry : x.end >= p.B - 0.005)).length,
+    endBelow: paths.filter(x => x.end < p.B - 0.005).length
+  };
+}
+</script>
+<script>
+const $ = id => document.getElementById(id);
+const money = v => Math.round(v).toLocaleString("en-US");
+let res, p, geo;
+const TIPS = {
+  rate: "Share of the starting portfolio spent in year 1, then the same real amount each year (adjusted by g). Default 4%: the well-known rule from Bengen and the Trinity study, based on US history over about 30 years.",
+  r: "Long-run compound return after inflation. Default 4%: a moderately cautious assumption for a mix of stocks and bonds.",
+  vol: "How much yearly returns swing (standard deviation). Default 12%: about a balanced stock and bond mix. All stocks is nearer 18%.",
+  n: "How many years the money must last. Default 30: age 65 to 95, the usual planning horizon.",
+  g: "Planned yearly change in withdrawals after inflation. Default 0: the same spending power every year.",
+  B: "Amount to leave at the end, in today's money. Default 0: the portfolio is there to be spent.",
+  N: "Number of random return sequences. More gives steadier results but runs slower. Default 500: a quick starting point; 2,000 or more is steadier.",
+  sigma: "Redraws sequences whose overall return is far from r. Default Off: keeps the very bad and very good retirements in the results.",
+  incomeText: "Work, pension or social benefit per year, after inflation. It is added to the withdrawal to give your spending; anything above the maximum stays invested. Examples: 12000, or 3000,5; 2000,7; 1000 (amount,years in order). No thousands separators. Default 0.",
+  min: "",
+  amount: "Spent in year 1, then the same real amount each year (adjusted by g). Default 40,000: 4% of the default portfolio.",
+  max: "The most you would spend in a year, including income. Anything above it stays invested. Default blank: no limit."
+};
+const tipFor = {};
+for (const id of [...Object.keys(TIPS), "floor"]) {
+  const text = [...$(id).closest("label").childNodes].find(c => c.nodeType === 3 && c.textContent.trim());
+  const span = document.createElement("span");
+  span.className = "tip"; text.replaceWith(span); span.append(text); span.dataset.tip = TIPS[id] || "";
+  tipFor[id] = span;
+}
+function refresh() {
+  const on = $("floor").checked;
+  tipFor.min.dataset.tip = "The least you can live on per year, including income. Default 30,000: an example, 3% of the default portfolio; use your own figure. " +
+    (on ? "Box ticked: spending is raised to this amount while money lasts." : "Box unticked: the method's amount is used, and lower years are only counted.");
+  tipFor.floor.dataset.tip = "Ticked: any year below the minimum is raised to it while money lasts. Unticked: low years are only counted.";
+  const swr = $("method").value === "fixed", byAmount = $("swrType").value === "amount";
+  $("swrbox").hidden = !swr; $("maxbox").hidden = swr;
+  $("ratebox").hidden = byAmount; $("amountbox").hidden = !byAmount;
+  const inc = parseIncome($("incomeText").value, +$("n").value || 0);
+  const planned = byAmount ? +$("amount").value : +$("rate").value / 100 * +$("P").value;
+  const first = inc ? inc.values[0] || 0 : 0;
+  $("warn").hidden = !(swr && +$("min").value > planned + first);
+  $("warn").textContent = `Warning: your minimum is more than the planned withdrawal plus first-year income (${Math.round(planned + first).toLocaleString("en-US")}).`;
+  $("incomeRead").textContent = inc ? inc.text : "Use amount,years; amount,years; amount";
+}
+for (const k in METHODS) $("method").add(new Option(METHODS[k].name, k));
+
+function run() {
+  if ($("newseed").checked) $("seed").value = Math.floor(Math.random() * 1e9);
+  p = {method: $("method").value, floor: $("floor").checked};
+  const inc = parseIncome($("incomeText").value, Math.min(120, Math.max(0, Math.floor(+$("n").value) || 0)));
+  p.income = inc && inc.values;
+  for (const k of ["rate","amount","age","P","r","vol","n","g","B","N","sigma","min","seed"]) p[k] = $(k).value === "" ? NaN : +$(k).value;
+  p.swrType = $("swrType").value;
+  p.max = p.method === "abw" && $("max").value !== "" ? +$("max").value : null;
+  for (const k of ["r","vol","g","rate"]) p[k] /= 100;
+  const bad = Object.values(p).some(v => Number.isNaN(v)) || !Number.isInteger(p.n) || p.n < 1 || p.n > 120 ||
+    !Number.isInteger(p.N) || p.N < 1 || p.N > 100000 || p.r <= -1 || p.g <= -1 || p.vol < 0 || p.P < 0 || p.B < 0 || p.min < 0 || p.rate < 0 || p.amount < 0 || !inc || (p.max !== null && !(p.max >= p.min));
+  $("msg").textContent = bad ? "Fill every field. Years: 1 to 120. Samples: 1 to 100,000. Amounts, rate and volatility can't be negative. Check the income format. A maximum can’t be below the minimum." : "";
+  if (bad) return;
+  const t = performance.now();
+  res = simulate(p);
+  const share = (c, of) => `<td>${money(c)} of ${money(of)}</td><td>${(100 * c / of).toFixed(1)}%</td>`;
+  const row = (label, c, of = p.N) => `<tr><td style="text-align:left;white-space:normal">${label}</td>${share(c, of)}</tr>`;
+  const m = money(p.min), ok = 100 * res.success / p.N;
+  // steps: <50, 50, 66, 75, 85, 90, 95, 97, 99, >99.9
+  const colors = ["#f05252","#f97316","#fb923c","#fbbf24","#fde047","#d5d9b0","#b4d69a","#8fd878","#55df55","#00f53d"];
+  const step = [50,66,75,85,90,95,97,99].filter(t => ok >= t).length + (ok > 99.9);
+  $("verdict").style.background = colors[step];
+  $("verdict").style.border = step < 7 ? "1px solid transparent" : "8px solid " + ["#a9642c","#aab4bf","#e6b422"][step - 7];
+  $("verdict").innerHTML = `<b>${(Math.floor(ok * 10 + 1e-9) / 10).toFixed(1)}% chance of success</b>` +
+    `${money(res.success)} of ${money(p.N)} sequences paid ${p.method === "fixed" ? "the planned amount, and " : ""}at least ${m}, every year and ` +
+    (p.B === 0 ? "never started a year at 0." : `ended with at least ${money(p.B)}.`);
+  $("summary").innerHTML = "<table>" +
+    (p.floor ? row(`Sequences needing a top-up to ${m}`, res.seqBelow) + row("Years needing a top-up", res.events, p.N * p.n) : "") +
+    row(`Sequences paid below ${m} in some year`, res.short) +
+    row(`Years paid below ${m}`, res.lowYears, p.N * p.n) +
+    (p.method === "fixed" ? row("Sequences that couldn’t pay the planned amount in some year", res.unmet) : "") +
+    (p.B === 0 ? row("Sequences that ran out before the last year", res.dry) : row(`Sequences ending below ${money(p.B)}`, res.endBelow)) +
+    `</table><small>One sequence can appear in several rows. Run time: ${((performance.now() - t) / 1000).toFixed(2)} s</small>`;
+  table();
+  draw();
+}
+const shown = () => $("tails").checked ? [0,1,2,3,4,5,6,7,8,9,10] : [1,2,3,4,5,6,7,8,9];
+const names = ["1st","10th","20th","30th","40th","50th","60th","70th","80th","90th","99th"];
+const view = () => $("view").value === "balance" ? {lines: res.balLines, fixed: res.fixedBal, bal: true} : {lines: res.lines, fixed: res.fixed};
+function table() {
+  const v = view();
+  $("table").innerHTML = "<tr><th>Age</th>" + shown().map(k => `<th>${names[k]}</th>`).join("") + "<th>Fixed r</th></tr>" +
+    v.fixed.map((f, i) => `<tr><td>${p.age + i}</td>` + shown().map(k => `<td>${money(v.lines[k][i])}</td>`).join("") + `<td>${money(f)}</td></tr>`).join("");
+}
+function draw() {
+  if (!res) return;
+  const V = view(), m = V.fixed.length;
+  const c = $("chart"), d = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight, x = c.getContext("2d");
+  c.width = W * d; c.height = H * d; x.scale(d, d);
+  const css = k => getComputedStyle(document.documentElement).getPropertyValue(k);
+  const L = 70, R = 34, T = 30, Bt = 40;
+  const top = Math.max(...V.lines[shown().at(-1)], ...V.fixed, V.bal ? p.B : p.min, 1) * 1.05;
+  const X = i => L + (W - L - R) * (m > 1 ? i / (m - 1) : .5), Y = v => H - Bt - (H - T - Bt) * v / top;
+  geo = {L, R, W};
+  x.font = "12px system-ui"; x.fillStyle = css("--mute"); x.strokeStyle = css("--line");
+  for (let k = 0; k <= 5; k++) {
+    const v = top * k / 5; x.beginPath(); x.moveTo(L, Y(v)); x.lineTo(W - R, Y(v)); x.stroke();
+    x.textAlign = "right"; x.fillText(money(v), L - 6, Y(v) + 4);
+  }
+  x.textAlign = "center";
+  const step = Math.max(1, Math.ceil(m / (W < 500 ? 6 : 12)));
+  for (let i = 0; i < m; i += step) x.fillText(p.age + i, X(i), H - 22);
+  x.fillText("Age", W / 2, H - 4);
+  x.textAlign = "left";
+  x.fillText((V.bal ? "Portfolio value at the start of each year" : "Yearly spending") + ". Blue: percentiles (thickest is 50th). Dashed: fixed r.", 4, 14);
+  const line = (data, width, color, dash) => {
+    x.strokeStyle = color; x.lineWidth = width; x.setLineDash(dash || []); x.beginPath();
+    data.forEach((v, i) => x[i ? "lineTo" : "moveTo"](X(i), Y(v))); x.stroke(); x.setLineDash([]);
+  };
+  shown().forEach(k => line(V.lines[k], [.6,1,1.6,2.3,3,4.5,3,2.3,1.6,1,.6][k], css("--abw")));
+  line(V.fixed, 2.5, css("--fix"), [7, 5]);
+  const ref = V.bal ? p.B : p.min;
+  if (ref) line(Array(m).fill(ref), 1, css("--mute"), [2, 4]);
+  x.fillStyle = css("--mute");
+  shown().filter(k => [0,1,5,9,10].includes(k)).forEach(k => x.fillText(names[k], W - R + 4, Y(V.lines[k][m - 1]) + 4));
+}
+$("chart").onpointermove = e => {
+  if (!res) return;
+  const V = view(), m = V.fixed.length;
+  const f = (e.offsetX - geo.L) / (geo.W - geo.L - geo.R), i = Math.max(0, Math.min(m - 1, Math.round(f * (m - 1))));
+  $("read").textContent = `Age ${p.age + i}: 10th ${money(V.lines[1][i])}, 50th ${money(V.lines[5][i])}, 90th ${money(V.lines[9][i])}, fixed r ${money(V.fixed[i])}`;
+};
+$("run").onclick = run;
+for (const id of ["method","floor","incomeText","n","min","rate","P","swrType","amount"]) $(id).addEventListener("input", refresh);
+$("method").addEventListener("change", () => { refresh(); $("view").value = $("method").value === "fixed" ? "balance" : "spending"; run(); });
+$("view").onchange = () => { if (res) { table(); draw(); } };
+refresh();
+$("tails").onchange = () => { if (res) { table(); draw(); } };
+addEventListener("resize", draw);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+run();
+</script>
+</body></html>
